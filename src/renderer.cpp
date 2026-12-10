@@ -12,6 +12,10 @@
 #include "shaders/easu_ps.h"
 #include "shaders/rcas_ps.h"
 #include "shaders/cas_ps.h"
+#include "shaders/nis_cs.h"
+
+// Réglages et tables de coefficients de NIS (SDK NVIDIA, licence MIT).
+#include "third_party/nis/NIS_Config.h"
 
 namespace CapturePipeline {
 
@@ -74,6 +78,7 @@ Renderer::Renderer(HWND hwnd, UINT width, UINT height)
 
     CreateBackBufferView();
     CreatePipeline();
+    CreateNis();
 }
 
 Renderer::~Renderer() = default;
@@ -84,6 +89,7 @@ const wchar_t* Renderer::GetModeName() const
     case ScalingMode::Bilinear:    return L"Bilinéaire";
     case ScalingMode::BilinearCas: return L"Bilinéaire + CAS";
     case ScalingMode::Fsr:         return L"FSR 1";
+    case ScalingMode::Nis:         return L"NIS";
     default:                       return L"?";
     }
 }
@@ -169,6 +175,142 @@ bool Renderer::EnsureIntermediate(UINT width, UINT height)
 
     m_intermediateWidth = width;
     m_intermediateHeight = height;
+    return true;
+}
+
+bool Renderer::CreateNis()
+{
+    if (FAILED(m_device->CreateComputeShader(g_nis_cs, sizeof(g_nis_cs), nullptr, &m_nisCS))) {
+        return false;
+    }
+
+    // Paramètres de NIS : même organisation que NISConfig.
+    D3D11_BUFFER_DESC bufferDesc = {};
+    bufferDesc.ByteWidth = sizeof(NISConfig);
+    bufferDesc.Usage = D3D11_USAGE_DYNAMIC;
+    bufferDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bufferDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(m_device->CreateBuffer(&bufferDesc, nullptr, &m_nisParams))) {
+        return false;
+    }
+
+    // Les deux tables de coefficients de NIS, rangées en textures :
+    // 64 lignes (phases) de 8 coefficients = 2 pixels RGBA float.
+    auto createCoefTexture = [this](const void* data,
+                                    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& srv) {
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = kFilterSize / 4;
+        desc.Height = kPhaseCount;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA init = {};
+        init.pSysMem = data;
+        init.SysMemPitch = kFilterSize * sizeof(float);
+
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        return SUCCEEDED(m_device->CreateTexture2D(&desc, &init, &texture)) &&
+               SUCCEEDED(m_device->CreateShaderResourceView(texture.Get(), nullptr, &srv));
+    };
+
+    if (!createCoefTexture(coef_scale, m_nisCoefScaleSRV) ||
+        !createCoefTexture(coef_usm, m_nisCoefUsmSRV)) {
+        m_nisCS.Reset();
+        return false;
+    }
+    return true;
+}
+
+bool Renderer::EnsureNisOutput(UINT width, UINT height)
+{
+    if (m_nisOutput && width == m_nisOutputWidth && height == m_nisOutputHeight) {
+        return true;
+    }
+
+    m_nisOutputSRV.Reset();
+    m_nisOutputUAV.Reset();
+    m_nisOutput.Reset();
+
+    // RGBA (et pas BGRA) : c'est le format que toutes les cartes
+    // savent écrire depuis un compute shader.
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+
+    if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &m_nisOutput)) ||
+        FAILED(m_device->CreateUnorderedAccessView(m_nisOutput.Get(), nullptr, &m_nisOutputUAV)) ||
+        FAILED(m_device->CreateShaderResourceView(m_nisOutput.Get(), nullptr, &m_nisOutputSRV))) {
+        m_nisOutputSRV.Reset();
+        m_nisOutputUAV.Reset();
+        m_nisOutput.Reset();
+        return false;
+    }
+
+    m_nisOutputWidth = width;
+    m_nisOutputHeight = height;
+    return true;
+}
+
+bool Renderer::RunNis(UINT width, UINT height)
+{
+    if (!m_nisCS) {
+        return false;
+    }
+
+    // NIS ne sait agrandir que de 1x à 2x : la fonction refuse sinon.
+    NISConfig config = {};
+    if (!NVScalerUpdateConfig(config, m_sharpness,
+                              0, 0, m_sourceWidth, m_sourceHeight, m_sourceWidth, m_sourceHeight,
+                              0, 0, width, height, width, height,
+                              NISHDRMode::None)) {
+        return false;
+    }
+    if (!EnsureNisOutput(width, height)) {
+        return false;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (FAILED(m_context->Map(m_nisParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return false;
+    }
+    memcpy(mapped.pData, &config, sizeof(config));
+    m_context->Unmap(m_nisParams.Get(), 0);
+
+    ID3D11ShaderResourceView* inputs[] = {
+        m_sourceView.Get(), m_nisCoefScaleSRV.Get(), m_nisCoefUsmSRV.Get()
+    };
+    ID3D11UnorderedAccessView* output = m_nisOutputUAV.Get();
+    ID3D11Buffer* params = m_nisParams.Get();
+    ID3D11SamplerState* sampler = m_linearSampler.Get();
+
+    m_context->CSSetShader(m_nisCS.Get(), nullptr, 0);
+    m_context->CSSetConstantBuffers(0, 1, &params);
+    m_context->CSSetSamplers(0, 1, &sampler);
+    m_context->CSSetShaderResources(0, 3, inputs);
+    m_context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+
+    // Un groupe de threads par bloc de 32 x 24 pixels (voir nis_cs.hlsl).
+    constexpr UINT kBlockWidth = 32;
+    constexpr UINT kBlockHeight = 24;
+    m_context->Dispatch((width + kBlockWidth - 1) / kBlockWidth,
+                        (height + kBlockHeight - 1) / kBlockHeight, 1);
+
+    // On détache tout : la sortie va être lue par la passe suivante.
+    ID3D11ShaderResourceView* nullViews[3] = {};
+    ID3D11UnorderedAccessView* nullUav = nullptr;
+    m_context->CSSetShaderResources(0, 3, nullViews);
+    m_context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    m_context->CSSetShader(nullptr, nullptr, 0);
     return true;
 }
 
@@ -298,6 +440,21 @@ void Renderer::Render()
     m_context->PSSetConstantBuffers(0, 1, &params);
     ID3D11SamplerState* sampler = m_linearSampler.Get();
     m_context->PSSetSamplers(0, 1, &sampler);
+
+    // NIS : agrandit et rend net en une passe (compute shader), puis on
+    // copie le résultat dans la fenêtre. NIS va au plus jusqu'à 2x : au-delà,
+    // il agrandit à 2x et le bilinéaire fait le reste.
+    if (m_mode == ScalingMode::Nis) {
+        UINT nisWidth = (outWidth < m_sourceWidth * 2) ? outWidth : m_sourceWidth * 2;
+        UINT nisHeight = (outHeight < m_sourceHeight * 2) ? outHeight : m_sourceHeight * 2;
+        if (RunNis(nisWidth, nisHeight)) {
+            DrawPass(backBuffer, m_nisOutputSRV.Get(), m_bilinearPS.Get(),
+                     nisWidth, nisHeight, outX, outY, outWidth, outHeight, 0.0f);
+            m_swapChain->Present(1, 0);
+            return;
+        }
+        // Sinon (fenêtre plus petite que le jeu...) : bilinéaire, plus bas.
+    }
 
     // Passe 1 (agrandir) : EASU est fait pour agrandir. Si la fenêtre
     // est plus petite que la source, on réduit en bilinéaire.

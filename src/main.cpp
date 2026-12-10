@@ -103,6 +103,9 @@ void OnKeyDown(HWND hwnd, WPARAM key)
     case VK_F3:
         g_renderer->SetMode(ScalingMode::Fsr);
         break;
+    case VK_F4:
+        g_renderer->SetMode(ScalingMode::Nis);
+        break;
     case VK_ADD:
     case VK_OEM_PLUS:
         g_renderer->SetSharpness(g_renderer->GetSharpness() + 0.1f);
@@ -340,7 +343,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
             if (g_titleDirty) {
                 g_titleDirty = false;
                 swprintf_s(title, L"%s | %s | Netteté %d %% | %d img/s"
-                                  L"   [F1-F3 mode, +/- netteté, F11 plein écran, Ctrl+Alt+S overlay]",
+                                  L"   [F1-F4 mode, +/- netteté, F11 plein écran, Ctrl+Alt+S overlay]",
                            targetTitle, renderer.GetModeName(),
                            static_cast<int>(std::lround(renderer.GetSharpness() * 100.0f)),
                            capturedFps);

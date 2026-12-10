@@ -134,7 +134,12 @@
     <FxCompile Include="src\shaders\cas_ps.hlsl">
       <ShaderType>Pixel</ShaderType>
     </FxCompile>
+    <FxCompile Include="src\shaders\nis_cs.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </FxCompile>
     <None Include="src\shaders\common.hlsli" />
+    <None Include="src\third_party\nis\NIS_Scaler.h" />
+    <ClInclude Include="src\third_party\nis\NIS_Config.h" />
   </ItemGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
