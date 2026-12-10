@@ -5,6 +5,11 @@
 #include <dxgi1_2.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
+#include <vector>
+
+// Fonctions GDI (lecture de l'image du curseur).
+#pragma comment(lib, "gdi32.lib")
 
 // Shaders compilés par fxc (voir CapturePipeline.vcxproj).
 #include "shaders/fullscreen_vs.h"
@@ -12,6 +17,7 @@
 #include "shaders/easu_ps.h"
 #include "shaders/rcas_ps.h"
 #include "shaders/cas_ps.h"
+#include "shaders/cursor_ps.h"
 #include "shaders/nis_cs.h"
 #include "shaders/fg_luma_cs.h"
 #include "shaders/fg_motion_cs.h"
@@ -102,6 +108,7 @@ Renderer::Renderer(HWND hwnd, UINT width, UINT height)
     CreatePipeline();
     CreateNis();
     CreateFrameGeneration();
+    CreateCursorResources();
 }
 
 Renderer::~Renderer() = default;
@@ -493,7 +500,7 @@ void Renderer::RenderFrom(ID3D11ShaderResourceView* input)
         if (RunNis(input, nisWidth, nisHeight)) {
             DrawPass(backBuffer, m_nisOutputSRV.Get(), m_bilinearPS.Get(),
                      nisWidth, nisHeight, outX, outY, outWidth, outHeight, 0.0f);
-            m_swapChain->Present(1, 0);
+            DrawCursorAndPresent(scale, outX, outY);
             return;
         }
         // Sinon (fenêtre plus petite que le jeu...) : bilinéaire, plus bas.
@@ -528,6 +535,216 @@ void Renderer::RenderFrom(ID3D11ShaderResourceView* input)
                  m_sourceWidth, m_sourceHeight, 0, 0, outWidth, outHeight, 0.0f);
         DrawPass(backBuffer, m_intermediateSRV.Get(), sharpenShader,
                  outWidth, outHeight, outX, outY, outWidth, outHeight, sharpenValue);
+    }
+
+    DrawCursorAndPresent(scale, outX, outY);
+}
+
+bool Renderer::CreateCursorResources()
+{
+    if (FAILED(m_device->CreatePixelShader(g_cursor_ps, sizeof(g_cursor_ps), nullptr, &m_cursorPS))) {
+        return false;
+    }
+
+    // Mélange classique : couleur * alpha + fond * (1 - alpha).
+    D3D11_BLEND_DESC blendDesc = {};
+    D3D11_RENDER_TARGET_BLEND_DESC& rt = blendDesc.RenderTarget[0];
+    rt.BlendEnable = TRUE;
+    rt.SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    rt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    rt.BlendOp = D3D11_BLEND_OP_ADD;
+    rt.SrcBlendAlpha = D3D11_BLEND_ONE;
+    rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    return SUCCEEDED(m_device->CreateBlendState(&blendDesc, &m_alphaBlend));
+}
+
+void Renderer::SetCursor(HCURSOR cursor, int x, int y)
+{
+    m_cursor = cursor;
+    m_cursorX = x;
+    m_cursorY = y;
+}
+
+bool Renderer::UpdateCursorTexture(HCURSOR cursor)
+{
+    m_cursorView.Reset();
+    m_cursorLoaded = cursor;
+
+    ICONINFO iconInfo = {};
+    if (!GetIconInfo(cursor, &iconInfo)) {
+        return false;
+    }
+
+    // Taille : celle de l'image couleur, ou du masque (deux fois plus
+    // haut pour les curseurs noir et blanc : masque ET + masque OU).
+    BITMAP bitmap = {};
+    int width = 0;
+    int height = 0;
+    if (iconInfo.hbmColor && GetObjectW(iconInfo.hbmColor, sizeof(bitmap), &bitmap)) {
+        width = bitmap.bmWidth;
+        height = bitmap.bmHeight;
+    }
+    else if (iconInfo.hbmMask && GetObjectW(iconInfo.hbmMask, sizeof(bitmap), &bitmap)) {
+        width = bitmap.bmWidth;
+        height = bitmap.bmHeight / 2;
+    }
+    if (iconInfo.hbmColor) DeleteObject(iconInfo.hbmColor);
+    if (iconInfo.hbmMask) DeleteObject(iconInfo.hbmMask);
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+
+    // On dessine le curseur deux fois, sur fond noir puis sur fond blanc.
+    // La différence entre les deux donne la transparence de chaque pixel,
+    // quel que soit le type de curseur (couleur, noir et blanc, inversé).
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height; // lignes de haut en bas
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+    HDC dc = CreateCompatibleDC(nullptr);
+    void* blackBits = nullptr;
+    void* whiteBits = nullptr;
+    HBITMAP black = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &blackBits, nullptr, 0);
+    HBITMAP white = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &whiteBits, nullptr, 0);
+    bool ok = dc && black && white;
+
+    std::vector<uint8_t> pixels;
+    if (ok) {
+        size_t byteCount = static_cast<size_t>(width) * height * 4;
+        HGDIOBJ old = SelectObject(dc, black);
+        memset(blackBits, 0x00, byteCount);
+        DrawIconEx(dc, 0, 0, cursor, width, height, 0, nullptr, DI_NORMAL);
+        SelectObject(dc, white);
+        memset(whiteBits, 0xFF, byteCount);
+        DrawIconEx(dc, 0, 0, cursor, width, height, 0, nullptr, DI_NORMAL);
+        SelectObject(dc, old);
+        GdiFlush();
+
+        // Pixel = couleur * a + fond * (1 - a)
+        // sur noir : couleur * a ; sur blanc : couleur * a + (1 - a).
+        // Donc a = 1 - (blanc - noir), et couleur = noir / a.
+        const uint8_t* b = static_cast<const uint8_t*>(blackBits);
+        const uint8_t* w = static_cast<const uint8_t*>(whiteBits);
+        pixels.resize(byteCount);
+        for (size_t i = 0; i < byteCount; i += 4) {
+            int alpha = 0;
+            for (int c = 0; c < 3; c++) {
+                int a = 255 - (w[i + c] - b[i + c]);
+                alpha = (a > alpha) ? a : alpha;
+            }
+            alpha = (alpha > 255) ? 255 : alpha;
+            for (int c = 0; c < 3; c++) {
+                int color = alpha > 0 ? b[i + c] * 255 / alpha : 0;
+                // Pixel "inversé" (ex. curseur texte) : blanc sur noir et
+                // noir sur blanc. On le dessine en blanc opaque.
+                if (w[i + c] < b[i + c]) {
+                    color = 255;
+                }
+                pixels[i + c] = static_cast<uint8_t>(color > 255 ? 255 : color);
+            }
+            pixels[i + 3] = static_cast<uint8_t>(alpha);
+        }
+    }
+
+    if (black) DeleteObject(black);
+    if (white) DeleteObject(white);
+    if (dc) DeleteDC(dc);
+    if (!ok) {
+        return false;
+    }
+
+    // Les octets sont dans l'ordre B, G, R, A.
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init = {};
+    init.pSysMem = pixels.data();
+    init.SysMemPitch = static_cast<UINT>(width) * 4;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(m_device->CreateTexture2D(&desc, &init, &texture)) ||
+        FAILED(m_device->CreateShaderResourceView(texture.Get(), nullptr, &m_cursorView))) {
+        m_cursorView.Reset();
+        return false;
+    }
+
+    m_cursorWidth = width;
+    m_cursorHeight = height;
+    m_cursorHotspotX = static_cast<int>(iconInfo.xHotspot);
+    m_cursorHotspotY = static_cast<int>(iconInfo.yHotspot);
+    return true;
+}
+
+void Renderer::DrawCursorAndPresent(float scale, UINT outX, UINT outY)
+{
+    if (m_cursor && m_cursorPS && m_alphaBlend) {
+        // Le curseur a changé de forme : on relit son image.
+        if (m_cursor != m_cursorLoaded) {
+            UpdateCursorTexture(m_cursor);
+        }
+
+        if (m_cursorView) {
+            // Le curseur est agrandi comme le reste de l'image.
+            float x = outX + (m_cursorX - m_cursorHotspotX) * scale;
+            float y = outY + (m_cursorY - m_cursorHotspotY) * scale;
+            float width = m_cursorWidth * scale;
+            float height = m_cursorHeight * scale;
+
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            if (SUCCEEDED(m_context->Map(m_params.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                ShaderParams params = {};
+                params.inputSize[0] = static_cast<float>(m_cursorWidth);
+                params.inputSize[1] = static_cast<float>(m_cursorHeight);
+                params.outputSize[0] = width;
+                params.outputSize[1] = height;
+                params.offset[0] = x;
+                params.offset[1] = y;
+                memcpy(mapped.pData, &params, sizeof(params));
+                m_context->Unmap(m_params.Get(), 0);
+            }
+
+            ID3D11RenderTargetView* backBuffer = m_renderTargetView.Get();
+            m_context->OMSetRenderTargets(1, &backBuffer, nullptr);
+            m_context->OMSetBlendState(m_alphaBlend.Get(), nullptr, 0xFFFFFFFF);
+
+            // Le rectangle peut dépasser de la fenêtre : le GPU coupe ce qui dépasse.
+            D3D11_VIEWPORT viewport = {};
+            viewport.TopLeftX = x;
+            viewport.TopLeftY = y;
+            viewport.Width = width;
+            viewport.Height = height;
+            viewport.MaxDepth = 1.0f;
+            m_context->RSSetViewports(1, &viewport);
+
+            ID3D11Buffer* params = m_params.Get();
+            ID3D11SamplerState* sampler = m_linearSampler.Get();
+            ID3D11ShaderResourceView* view = m_cursorView.Get();
+            m_context->IASetInputLayout(nullptr);
+            m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            m_context->VSSetShader(m_fullscreenVS.Get(), nullptr, 0);
+            m_context->PSSetConstantBuffers(0, 1, &params);
+            m_context->PSSetSamplers(0, 1, &sampler);
+            m_context->PSSetShader(m_cursorPS.Get(), nullptr, 0);
+            m_context->PSSetShaderResources(0, 1, &view);
+            m_context->Draw(3, 0);
+
+            ID3D11ShaderResourceView* nullView = nullptr;
+            m_context->PSSetShaderResources(0, 1, &nullView);
+            m_context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        }
     }
 
     m_swapChain->Present(1, 0);

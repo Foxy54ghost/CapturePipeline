@@ -35,6 +35,11 @@ public:
     // (il faut deux images de même taille).
     bool RenderGenerated();
 
+    // Curseur de la souris à dessiner par-dessus l'image (mode overlay).
+    // (x, y) : pointe du curseur, en pixels de l'image capturée.
+    // cursor = nullptr : pas de curseur.
+    void SetCursor(HCURSOR cursor, int x, int y);
+
     void SetFrameGeneration(bool enabled) { m_frameGeneration = enabled; }
     bool GetFrameGeneration() const { return m_frameGeneration; }
 
@@ -65,6 +70,13 @@ private:
 
     // Agrandit 'input' (taille de la source) dans la fenêtre et fait le Present.
     void RenderFrom(ID3D11ShaderResourceView* input);
+
+    bool CreateCursorResources();
+    bool UpdateCursorTexture(HCURSOR cursor);
+
+    // Dessine le curseur (s'il y en a un), puis fait le Present.
+    // scale, outX, outY : comment la source a été placée dans la fenêtre.
+    void DrawCursorAndPresent(float scale, UINT outX, UINT outY);
 
     bool CreateFrameGeneration();
     bool EnsureFrameGenerationTextures();
@@ -124,6 +136,19 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_nisOutputSRV;
     UINT m_nisOutputWidth = 0;
     UINT m_nisOutputHeight = 0;
+
+    // Curseur de la souris.
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> m_cursorPS;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> m_alphaBlend;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_cursorView;
+    HCURSOR m_cursor = nullptr;         // curseur à dessiner
+    HCURSOR m_cursorLoaded = nullptr;   // curseur dont m_cursorView est l'image
+    int m_cursorX = 0;
+    int m_cursorY = 0;
+    int m_cursorWidth = 0;
+    int m_cursorHeight = 0;
+    int m_cursorHotspotX = 0;
+    int m_cursorHotspotY = 0;
 
     // Génération d'images.
     // Texture lisible et modifiable par un compute shader.

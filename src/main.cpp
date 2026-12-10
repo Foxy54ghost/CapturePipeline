@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <winuser.h>
 #include <shellapi.h>
+#include <dwmapi.h>
 #include <cmath>
 #include <cstdio>
 #include <winrt/base.h>
@@ -322,7 +323,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     }
 
     CursorControl cursorControl;
-    bool cursorInImage = false;
 
     MSG msg = {};
     int framesThisSecond = 0;
@@ -354,13 +354,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                                  GetForegroundWindow() == targetWindow;
             cursorControl.Update(overlayActive, targetWindow);
 
-            // Le curseur est dessiné dans l'image seulement en overlay.
+            // En overlay, le vrai curseur est caché : on le dessine nous-mêmes
+            // par-dessus l'image agrandie, à la bonne place. (On ne compte pas
+            // sur la capture : quand le curseur est caché, elle ne le montre pas.)
             // En mode fenêtré, il ferait doublon avec le vrai.
-            bool wantCursorInImage = displayModes.Get() == DisplayMode::Overlay;
-            if (captureStarted && wantCursorInImage != cursorInImage) {
-                capture.SetCursorCaptureEnabled(wantCursorInImage);
-                cursorInImage = wantCursorInImage;
+            HCURSOR cursor = nullptr;
+            int cursorX = 0;
+            int cursorY = 0;
+            if (displayModes.Get() == DisplayMode::Overlay) {
+                CURSORINFO cursorInfo = { sizeof(CURSORINFO) };
+                RECT frameBounds = {};
+                // L'image capturée couvre exactement ce rectangle de la fenêtre du jeu.
+                if (GetCursorInfo(&cursorInfo) &&
+                    SUCCEEDED(DwmGetWindowAttribute(targetWindow, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                                    &frameBounds, sizeof(frameBounds)))) {
+                    cursor = cursorInfo.hCursor; // nullptr si le jeu cache la souris
+                    cursorX = cursorInfo.ptScreenPos.x - frameBounds.left;
+                    cursorY = cursorInfo.ptScreenPos.y - frameBounds.top;
+                }
             }
+            renderer.SetCursor(cursor, cursorX, cursorY);
 
             // Nouvelle image ? On la copie. Sinon on réaffiche la précédente.
             CapturedFrame frame;

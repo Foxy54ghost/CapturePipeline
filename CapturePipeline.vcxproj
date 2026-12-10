@@ -134,6 +134,9 @@
     <FxCompile Include="src\shaders\cas_ps.hlsl">
       <ShaderType>Pixel</ShaderType>
     </FxCompile>
+    <FxCompile Include="src\shaders\cursor_ps.hlsl">
+      <ShaderType>Pixel</ShaderType>
+    </FxCompile>
     <FxCompile Include="src\shaders\nis_cs.hlsl">
       <ShaderType>Compute</ShaderType>
     </FxCompile>
