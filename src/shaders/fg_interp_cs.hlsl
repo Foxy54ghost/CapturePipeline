@@ -5,9 +5,12 @@
 //     viseur, mini-carte...), qui ne bouge pas même quand le décor bouge ;
 //   - le mouvement des 4 blocs les plus proches : pour les bords des
 //     objets, qui sont à cheval entre deux blocs.
-// Pour chacun, on compare A(q - v) et B(q + v) sur les 3 x 3 pixels autour
-// de p, et on garde celui qui colle le mieux. L'image vaut alors
-// (A(p - v) + B(p + v)) / 2.
+// v est le déplacement de A jusqu'au milieu (de A à B : 2v). Pour une image
+// au moment t (0 = A, 1 = B ; 0,5 pour x2, 1/3 et 2/3 pour x3), le point
+// p vient de A(p - 2t.v) et va vers B(p + 2(1-t).v).
+// Pour chaque candidat, on compare ces deux points sur les 3 x 3 pixels
+// autour de p, et on garde celui qui colle le mieux. L'image vaut alors
+// le mélange des deux, pondéré par t.
 // Si même le meilleur colle mal, on revient à un simple mélange de A et B,
 // moins net mais sans déformation.
 
@@ -27,9 +30,10 @@ static const float kTrustRange = 0.08;
 // on garde l'interface parfaitement nette.
 static const float kStaticBonus = 0.004;
 
-float3 LoadColor(Texture2D tex, int2 p)
+// Lit une image à une position en pixels (pas forcément entière).
+float3 SampleColor(Texture2D tex, float2 p)
 {
-    return tex.Load(int3(clamp(p, int2(0, 0), int2(gOutSize) - 1), 0)).rgb;
+    return tex.SampleLevel(gLinear, (p + 0.5) / float2(gOutSize), 0).rgb;
 }
 
 float Luma(float3 c)
@@ -37,16 +41,19 @@ float Luma(float3 c)
     return dot(c, float3(0.299, 0.587, 0.114));
 }
 
-// Différence moyenne entre A(q - v) et B(q + v) sur les 3 x 3 pixels autour de p.
-float LocalError(int2 p, int2 v)
+// Différence moyenne entre A(q - 2t.v) et B(q + 2(1-t).v) sur les 3 x 3
+// pixels autour de p.
+float LocalError(int2 p, float2 v)
 {
+    float2 va = v * (2.0 * gTime);
+    float2 vb = v * (2.0 * (1.0 - gTime));
     float error = 0.0;
     [unroll]
     for (int y = -1; y <= 1; y++) {
         [unroll]
         for (int x = -1; x <= 1; x++) {
-            int2 q = p + int2(x, y);
-            error += abs(Luma(LoadColor(gPrev, q - v)) - Luma(LoadColor(gCur, q + v)));
+            float2 q = float2(p + int2(x, y));
+            error += abs(Luma(SampleColor(gPrev, q - va)) - Luma(SampleColor(gCur, q + vb)));
         }
     }
     return error / 9.0;
@@ -67,14 +74,14 @@ void main(uint3 id : SV_DispatchThreadID)
     int2 maxBlock = int2(gBlocks) - 1;
 
     // Candidat 0 : immobile.
-    int2 bestV = int2(0, 0);
+    float2 bestV = float2(0.0, 0.0);
     float bestError = LocalError(p, bestV) - kStaticBonus;
 
     [unroll]
     for (int i = 0; i < 4; i++) {
         int2 b = clamp(b0 + int2(i & 1, i >> 1), int2(0, 0), maxBlock);
         // Mouvement en pixels à la moitié -> pleine taille.
-        int2 v = int2(gMotion.Load(int3(b, 0)).xy) * 2;
+        float2 v = gMotion.Load(int3(b, 0)).xy * 2.0;
         float error = LocalError(p, v);
         if (error < bestError) {
             bestError = error;
@@ -82,11 +89,12 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    float3 a = LoadColor(gPrev, p - bestV);
-    float3 b = LoadColor(gCur, p + bestV);
-    float3 compensated = (a + b) * 0.5;
+    float2 pos = float2(p);
+    float3 a = SampleColor(gPrev, pos - bestV * (2.0 * gTime));
+    float3 b = SampleColor(gCur, pos + bestV * (2.0 * (1.0 - gTime)));
+    float3 compensated = lerp(a, b, gTime);
 
-    float3 blended = (LoadColor(gPrev, p) + LoadColor(gCur, p)) * 0.5;
+    float3 blended = lerp(SampleColor(gPrev, pos), SampleColor(gCur, pos), gTime);
 
     float distrust = saturate((max(bestError, 0.0) - kTrustLimit) / kTrustRange);
     gOutput[id.xy] = float4(lerp(compensated, blended, distrust), 1.0);
