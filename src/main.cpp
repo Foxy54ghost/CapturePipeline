@@ -14,6 +14,7 @@
 #include "window_picker.h"
 #include "display_modes.h"
 #include "cursor_control.h"
+#include "game_settings.h"
 
 // Style Windows moderne pour les boutons et la liste.
 #pragma comment(linker, "\"/manifestdependency:type='win32' \
@@ -33,11 +34,42 @@ DisplayModes* g_displayModes = nullptr;
 // La fenêtre capturée (le jeu).
 HWND g_targetWindow = nullptr;
 
+// Réglages enregistrés du jeu capturé.
+GameSettingsStore* g_settingsStore = nullptr;
+
 // Mis à true quand le titre doit être réécrit tout de suite.
 bool g_titleDirty = true;
 
 // Identifiant du raccourci global Ctrl+Alt+S.
 constexpr int kOverlayHotkeyId = 1;
+
+// Enregistre les réglages actuels pour le jeu capturé.
+void SaveGameSettings()
+{
+    if (!g_settingsStore || !g_renderer || !g_displayModes) {
+        return;
+    }
+    GameSettings settings;
+    settings.scalingMode = g_renderer->GetMode();
+    settings.sharpness = g_renderer->GetSharpness();
+    settings.displayMode = g_displayModes->Get();
+    g_settingsStore->Save(settings);
+}
+
+// Passe en overlay par-dessus le jeu.
+void EnterOverlay()
+{
+    // Si le jeu est réduit dans la barre des tâches, on le rouvre.
+    if (IsIconic(g_targetWindow)) {
+        ShowWindow(g_targetWindow, SW_RESTORE);
+    }
+    g_displayModes->SetOverlay(g_targetWindow);
+
+    // On rend le clavier au jeu. Windows l'autorise ici parce
+    // qu'on vient de recevoir un raccourci clavier (ou, au démarrage,
+    // parce que notre fenêtre est au premier plan).
+    SetForegroundWindow(g_targetWindow);
+}
 
 // Ctrl+Alt+S : active ou coupe l'overlay.
 // En overlay, notre fenêtre ne reçoit plus le clavier (il va au jeu),
@@ -49,16 +81,9 @@ void ToggleOverlay(HWND hwnd)
         SetForegroundWindow(hwnd);
     }
     else {
-        // Si le jeu est réduit dans la barre des tâches, on le rouvre.
-        if (IsIconic(g_targetWindow)) {
-            ShowWindow(g_targetWindow, SW_RESTORE);
-        }
-        g_displayModes->SetOverlay(g_targetWindow);
-
-        // On rend le clavier au jeu. Windows l'autorise ici parce
-        // qu'on vient de recevoir un raccourci clavier.
-        SetForegroundWindow(g_targetWindow);
+        EnterOverlay();
     }
+    SaveGameSettings();
     g_titleDirty = true;
 }
 
@@ -100,6 +125,7 @@ void OnKeyDown(HWND hwnd, WPARAM key)
     default:
         return;
     }
+    SaveGameSettings();
     g_titleDirty = true;
 }
 
@@ -234,6 +260,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     Renderer renderer(hwnd, clientRect.right - clientRect.left, clientRect.bottom - clientRect.top);
     g_renderer = &renderer;
 
+    // Réglages enregistrés pour ce jeu (s'il y en a).
+    GameSettingsStore settingsStore(targetWindow);
+    GameSettings settings;
+    if (settingsStore.Load(settings)) {
+        renderer.SetMode(settings.scalingMode);
+        renderer.SetSharpness(settings.sharpness);
+        if (settings.displayMode == DisplayMode::Fullscreen) {
+            displayModes.SetFullscreen();
+        }
+        else if (settings.displayMode == DisplayMode::Overlay) {
+            EnterOverlay();
+        }
+    }
+    g_settingsStore = &settingsStore;
+
     CaptureSystem capture(targetWindow, renderer.GetDevice());
     bool captureStarted = capture.Start();
 
@@ -311,6 +352,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
         }
     }
 
+    g_settingsStore = nullptr;
     g_displayModes = nullptr;
     g_renderer = nullptr;
     return static_cast<int>(msg.wParam);
