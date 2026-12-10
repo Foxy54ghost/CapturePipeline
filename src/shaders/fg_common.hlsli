@@ -16,7 +16,7 @@ cbuffer FgParams : register(b0)
     uint2 gOutSize;   // taille de l'image écrite
     uint2 gBlocks;    // nombre de blocs de 16 x 16 pixels (pleine taille)
     uint  gIsColor;   // fg_luma : 1 si l'entrée est en couleur
-    uint  gPad;
+    float gTime;      // fg_interp : moment de l'image créée, entre A (0) et B (1)
 };
 
 // Taille d'un bloc, en pixels de l'image au quart et à la moitié.

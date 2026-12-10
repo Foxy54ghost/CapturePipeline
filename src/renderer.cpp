@@ -52,7 +52,7 @@ struct FgParams {
     UINT outSize[2];
     UINT blocks[2];
     UINT isColor;
-    UINT pad;
+    float time;
 };
 static_assert(sizeof(FgParams) % 16 == 0, "Un cbuffer fait un multiple de 16 octets");
 
@@ -826,7 +826,7 @@ bool Renderer::EnsureFrameGenerationTextures()
 void Renderer::RunCompute(ID3D11ComputeShader* shader, ID3D11ShaderResourceView* const* inputs,
                           UINT inputCount, ID3D11UnorderedAccessView* output,
                           UINT inWidth, UINT inHeight, UINT outWidth, UINT outHeight,
-                          UINT groupsX, UINT groupsY, UINT isColor)
+                          UINT groupsX, UINT groupsY, UINT isColor, float time)
 {
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (SUCCEEDED(m_context->Map(m_fgParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -838,6 +838,7 @@ void Renderer::RunCompute(ID3D11ComputeShader* shader, ID3D11ShaderResourceView*
         params.blocks[0] = DivideRoundUp(m_sourceWidth, kFgBlockSize);
         params.blocks[1] = DivideRoundUp(m_sourceHeight, kFgBlockSize);
         params.isColor = isColor;
+        params.time = time;
         memcpy(mapped.pData, &params, sizeof(params));
         m_context->Unmap(m_fgParams.Get(), 0);
     }
@@ -859,9 +860,9 @@ void Renderer::RunCompute(ID3D11ComputeShader* shader, ID3D11ShaderResourceView*
     m_context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
 }
 
-bool Renderer::RenderGenerated()
+bool Renderer::PrepareGeneration()
 {
-    if (!m_frameGeneration || !m_hasPrevious || !m_fgLumaCS || !m_sourceView) {
+    if (m_frameGenFactor < 2 || !m_hasPrevious || !m_fgLumaCS || !m_sourceView) {
         return false;
     }
     if (!EnsureFrameGenerationTextures()) {
@@ -903,19 +904,25 @@ bool Renderer::RenderGenerated()
     RunCompute(m_fgRefineCS.Get(), refineInputs, 3, m_motion.uav.Get(),
                halfW, halfH, blocksW, blocksH,
                DivideRoundUp(blocksW, kGroup), DivideRoundUp(blocksH, kGroup), 0);
+    m_context->CSSetShader(nullptr, nullptr, 0);
+    return true;
+}
 
-    // 4. Image intermédiaire, pleine taille.
+void Renderer::RenderGeneratedAt(float t)
+{
+    constexpr UINT kGroup = 8;
+
+    // 4. Image intermédiaire au moment t, pleine taille.
     ID3D11ShaderResourceView* interpInputs[3] = {
         m_prevSourceView.Get(), m_sourceView.Get(), m_motion.srv.Get()
     };
     RunCompute(m_fgInterpCS.Get(), interpInputs, 3, m_generated.uav.Get(),
                m_sourceWidth, m_sourceHeight, m_sourceWidth, m_sourceHeight,
-               DivideRoundUp(m_sourceWidth, kGroup), DivideRoundUp(m_sourceHeight, kGroup), 0);
+               DivideRoundUp(m_sourceWidth, kGroup), DivideRoundUp(m_sourceHeight, kGroup), 0, t);
     m_context->CSSetShader(nullptr, nullptr, 0);
 
     // 5. On l'agrandit et on l'affiche comme une image normale.
     RenderFrom(m_generated.srv.Get());
-    return true;
 }
 
 void Renderer::Resize(UINT width, UINT height)

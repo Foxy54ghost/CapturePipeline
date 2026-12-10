@@ -119,8 +119,10 @@ bool GameSettingsStore::Load(GameSettings& settings) const
         }
     }
 
-    settings.frameGeneration = GetPrivateProfileIntW(
-        m_section.c_str(), L"framegen", settings.frameGeneration ? 1 : 0, m_iniPath.c_str()) != 0;
+    // framegen : 0 = coupée, 2 = x2, 3 = x3 (1 = x2, ancienne version).
+    int framegen = static_cast<int>(GetPrivateProfileIntW(
+        m_section.c_str(), L"framegen", 0, m_iniPath.c_str()));
+    settings.frameGeneration = (framegen == 1) ? 2 : (framegen >= 2 && framegen <= 3) ? framegen : 1;
     return true;
 }
 
@@ -145,8 +147,8 @@ void GameSettingsStore::Save(const GameSettings& settings) const
         }
     }
 
-    WritePrivateProfileStringW(m_section.c_str(), L"framegen",
-                               settings.frameGeneration ? L"1" : L"0", m_iniPath.c_str());
+    std::wstring framegen = std::to_wstring(settings.frameGeneration >= 2 ? settings.frameGeneration : 0);
+    WritePrivateProfileStringW(m_section.c_str(), L"framegen", framegen.c_str(), m_iniPath.c_str());
 }
 
 } // namespace CapturePipeline

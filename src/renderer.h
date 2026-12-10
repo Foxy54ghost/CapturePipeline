@@ -28,20 +28,24 @@ public:
     // Sans source : fond bleu.
     void Render();
 
-    // Génération d'images (x2) : crée une image intermédiaire entre
-    // l'image précédente et l'actuelle, l'agrandit et fait le Present.
-    // A appeler juste après UpdateSource, avant Render.
-    // Renvoie false si elle n'est pas active ou pas encore possible
-    // (il faut deux images de même taille).
-    bool RenderGenerated();
+    // Génération d'images, en deux temps, juste après UpdateSource :
+    // 1. PrepareGeneration cherche le mouvement entre l'image précédente
+    //    et l'actuelle. Renvoie false si la génération est coupée ou pas
+    //    encore possible (il faut deux images de même taille).
+    // 2. RenderGeneratedAt crée l'image au moment t (entre 0 = précédente
+    //    et 1 = actuelle), l'agrandit et fait le Present. Puis Render
+    //    affiche la vraie image.
+    bool PrepareGeneration();
+    void RenderGeneratedAt(float t);
 
     // Curseur de la souris à dessiner par-dessus l'image (mode overlay).
     // (x, y) : pointe du curseur, en pixels de l'image capturée.
     // cursor = nullptr : pas de curseur.
     void SetCursor(HCURSOR cursor, int x, int y);
 
-    void SetFrameGeneration(bool enabled) { m_frameGeneration = enabled; }
-    bool GetFrameGeneration() const { return m_frameGeneration; }
+    // Génération d'images : 1 = coupée, 2 = x2, 3 = x3.
+    void SetFrameGenerationFactor(int factor) { m_frameGenFactor = (factor >= 2 && factor <= 3) ? factor : 1; }
+    int GetFrameGenerationFactor() const { return m_frameGenFactor; }
 
     // A appeler sur WM_SIZE.
     void Resize(UINT width, UINT height);
@@ -83,7 +87,7 @@ private:
     void RunCompute(ID3D11ComputeShader* shader, ID3D11ShaderResourceView* const* inputs,
                     UINT inputCount, ID3D11UnorderedAccessView* output,
                     UINT inWidth, UINT inHeight, UINT outWidth, UINT outHeight,
-                    UINT groupsX, UINT groupsY, UINT isColor);
+                    UINT groupsX, UINT groupsY, UINT isColor, float time = 0.0f);
 
     // Une passe = un triangle plein écran avec un pixel shader.
     // Lit 'input' (inputWidth x inputHeight) et dessine dans 'target',
@@ -157,7 +161,7 @@ private:
         Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
     };
-    bool m_frameGeneration = false;
+    int m_frameGenFactor = 1;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_fgLumaCS;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_fgMotionCS;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_fgRefineCS;

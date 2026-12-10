@@ -11,7 +11,7 @@ struct GameSettings {
     ScalingMode scalingMode = ScalingMode::Fsr;
     float sharpness = 0.5f;
     DisplayMode displayMode = DisplayMode::Windowed;
-    bool frameGeneration = false;
+    int frameGeneration = 1; // 1 = coupée, 2 = x2, 3 = x3
 };
 
 // Réglages enregistrés par jeu, dans CapturePipeline.ini à côté de l'exe.

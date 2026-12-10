@@ -54,7 +54,7 @@ void SaveGameSettings()
     settings.scalingMode = g_renderer->GetMode();
     settings.sharpness = g_renderer->GetSharpness();
     settings.displayMode = g_displayModes->Get();
-    settings.frameGeneration = g_renderer->GetFrameGeneration();
+    settings.frameGeneration = g_renderer->GetFrameGenerationFactor();
     g_settingsStore->Save(settings);
 }
 
@@ -109,7 +109,9 @@ void OnKeyDown(HWND hwnd, WPARAM key)
         g_renderer->SetMode(ScalingMode::Nis);
         break;
     case VK_F5:
-        g_renderer->SetFrameGeneration(!g_renderer->GetFrameGeneration());
+        // Coupée -> x2 -> x3 -> coupée.
+        g_renderer->SetFrameGenerationFactor(
+            g_renderer->GetFrameGenerationFactor() >= 3 ? 1 : g_renderer->GetFrameGenerationFactor() + 1);
         break;
     case VK_ADD:
     case VK_OEM_PLUS:
@@ -303,7 +305,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     if (settingsStore.Load(settings)) {
         renderer.SetMode(settings.scalingMode);
         renderer.SetSharpness(settings.sharpness);
-        renderer.SetFrameGeneration(settings.frameGeneration);
+        renderer.SetFrameGenerationFactor(settings.frameGeneration);
         if (settings.displayMode == DisplayMode::Fullscreen) {
             displayModes.SetFullscreen();
         }
@@ -381,17 +383,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 renderer.UpdateSource(frame.texture.Get(), frame.width, frame.height);
                 framesThisSecond++;
 
-                // Génération d'images : on affiche d'abord une image
-                // intermédiaire, puis la vraie (Render, plus bas).
-                // Chaque Present attend une synchro verticale : ça ne vaut
-                // le coup que si le jeu va au plus à la moitié de la
-                // fréquence de l'écran (ex. 30 img/s sur un écran 60 Hz).
+                // Génération d'images : on affiche d'abord les images
+                // intermédiaires (1 en x2, 2 en x3), puis la vraie (Render,
+                // plus bas). Chaque Present attend une synchro verticale :
+                // en xN, il faut que le jeu aille au plus à 1/N de la
+                // fréquence de l'écran (ex. x3 : 20 img/s sur 60 Hz,
+                // 48 sur 144 Hz). Sinon on fait moins d'images.
                 double nowMs = NowMs();
                 double frameIntervalMs = nowMs - lastFrameMs;
                 lastFrameMs = nowMs;
                 double refreshMs = 1000.0 / refreshRate;
-                if (frameIntervalMs > 1.5 * refreshMs && renderer.RenderGenerated()) {
-                    shownThisSecond++;
+                int factor = renderer.GetFrameGenerationFactor();
+                while (factor >= 2 && frameIntervalMs < (factor - 0.5) * refreshMs) {
+                    factor--;
+                }
+                if (factor >= 2 && renderer.PrepareGeneration()) {
+                    for (int k = 1; k < factor; k++) {
+                        renderer.RenderGeneratedAt(static_cast<float>(k) / factor);
+                        shownThisSecond++;
+                    }
                 }
             }
 
@@ -411,8 +421,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
             if (g_titleDirty) {
                 g_titleDirty = false;
                 wchar_t fgText[64] = L"";
-                if (renderer.GetFrameGeneration()) {
-                    swprintf_s(fgText, L" | Génération x2 : %d img/s affichées", shownFps);
+                if (renderer.GetFrameGenerationFactor() >= 2) {
+                    swprintf_s(fgText, L" | Génération x%d : %d img/s affichées",
+                               renderer.GetFrameGenerationFactor(), shownFps);
                 }
                 swprintf_s(title, L"%s | %s | Netteté %d %% | %d img/s%s"
                                   L"   [F1-F4 mode, +/- netteté, F5 génération, F11 plein écran, Ctrl+Alt+S overlay]",
