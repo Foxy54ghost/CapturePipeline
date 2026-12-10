@@ -38,6 +38,9 @@ public:
     bool PrepareGeneration();
     void RenderGeneratedAt(float t);
 
+    // Réaffiche la dernière image créée par RenderGeneratedAt.
+    void RenderLastGenerated() { RenderFrom(m_generated.srv.Get()); }
+
     // Curseur de la souris à dessiner par-dessus l'image (mode overlay).
     // (x, y) : pointe du curseur, en pixels de l'image capturée.
     // cursor = nullptr : pas de curseur.

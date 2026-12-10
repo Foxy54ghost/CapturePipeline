@@ -332,7 +332,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     int shownThisSecond = 0;   // images générées
     int shownFps = 0;
     int refreshRate = GetRefreshRate(hwnd);
-    double lastFrameMs = NowMs();
+    // Rythme de la génération d'images (voir plus bas).
+    double captureMs = NowMs();      // arrivée de la dernière image capturée
+    double avgIntervalMs = 0.0;      // écart moyen entre deux images capturées
+    int slots = 1;                   // images à afficher par image capturée
+    bool generationReady = false;    // mouvement prêt pour la paire actuelle
+    int shownSlot = 0;               // dernière image créée pour cette paire
     ULONGLONG lastSecond = GetTickCount64();
 
     while (true) {
@@ -383,26 +388,27 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 renderer.UpdateSource(frame.texture.Get(), frame.width, frame.height);
                 framesThisSecond++;
 
-                // Génération d'images : on affiche d'abord les images
-                // intermédiaires (1 en x2, 2 en x3), puis la vraie (Render,
-                // plus bas). Chaque Present attend une synchro verticale :
-                // en xN, il faut que le jeu aille au plus à 1/N de la
-                // fréquence de l'écran (ex. x3 : 20 img/s sur 60 Hz,
-                // 48 sur 144 Hz). Sinon on fait moins d'images.
+                // Écart moyen entre deux images du jeu (lissé, pour ne pas
+                // sauter à chaque image un peu en retard). Au-delà de 250 ms
+                // (jeu en pause...), on ne compte pas.
                 double nowMs = NowMs();
-                double frameIntervalMs = nowMs - lastFrameMs;
-                lastFrameMs = nowMs;
+                double intervalMs = nowMs - captureMs;
+                intervalMs = (intervalMs < 250.0) ? intervalMs : 250.0;
+                captureMs = nowMs;
+                avgIntervalMs = (avgIntervalMs <= 0.0) ? intervalMs
+                                                       : avgIntervalMs * 0.8 + intervalMs * 0.2;
+
+                // En xN, chaque image capturée est remplacée par N images
+                // affichées. Chacune doit rester au moins une synchro
+                // verticale à l'écran : si le jeu va trop vite pour xN,
+                // on fait moins d'images.
                 double refreshMs = 1000.0 / refreshRate;
-                int factor = renderer.GetFrameGenerationFactor();
-                while (factor >= 2 && frameIntervalMs < (factor - 0.5) * refreshMs) {
-                    factor--;
+                slots = renderer.GetFrameGenerationFactor();
+                while (slots >= 2 && avgIntervalMs < (slots - 0.25) * refreshMs) {
+                    slots--;
                 }
-                if (factor >= 2 && renderer.PrepareGeneration()) {
-                    for (int k = 1; k < factor; k++) {
-                        renderer.RenderGeneratedAt(static_cast<float>(k) / factor);
-                        shownThisSecond++;
-                    }
-                }
+                generationReady = slots >= 2 && renderer.PrepareGeneration();
+                shownSlot = 0;
             }
 
             // Une fois par seconde : nombre d'images capturées.
@@ -433,8 +439,32 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 SetWindowTextW(hwnd, title);
             }
 
-            // Render fait le Present (attend la synchro verticale).
-            renderer.Render();
+            // Génération d'images : entre deux images du jeu, on répartit
+            // les images affichées régulièrement dans le temps. En x3 avec
+            // 50 ms entre deux images du jeu : l'image à 1/3 pendant
+            // ~17 ms, puis celle à 2/3 pendant ~17 ms, puis la vraie.
+            // (Avant, elles partaient d'un coup, puis la vraie restait
+            // affichée tout le reste du temps : moins fluide.)
+            int slot = slots;
+            if (generationReady) {
+                double phase = (NowMs() - captureMs) / (avgIntervalMs / slots);
+                slot = 1 + static_cast<int>(phase);
+            }
+
+            // Chaque Render fait un Present (attend la synchro verticale).
+            if (generationReady && slot < slots) {
+                if (slot != shownSlot) {
+                    renderer.RenderGeneratedAt(static_cast<float>(slot) / slots);
+                    shownSlot = slot;
+                    shownThisSecond++;
+                }
+                else {
+                    renderer.RenderLastGenerated();
+                }
+            }
+            else {
+                renderer.Render();
+            }
         }
     }
 
