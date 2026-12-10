@@ -16,6 +16,7 @@ constexpr ScalingModeName kScalingModeNames[] = {
     { ScalingMode::Bilinear,    L"bilinear" },
     { ScalingMode::BilinearCas, L"bilinear_cas" },
     { ScalingMode::Fsr,         L"fsr" },
+    { ScalingMode::Nis,         L"nis" },
 };
 
 struct DisplayModeName { DisplayMode mode; const wchar_t* name; };

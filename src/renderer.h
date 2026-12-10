@@ -10,6 +10,7 @@ enum class ScalingMode {
     Bilinear,     // filtrage GPU simple (référence)
     BilinearCas,  // bilinéaire + netteté CAS
     Fsr,          // AMD FSR 1 : EASU (agrandir) + RCAS (netteté)
+    Nis,          // NVIDIA Image Scaling : agrandir + netteté en une passe
     Count,
 };
 
@@ -45,6 +46,12 @@ private:
     bool CreateBackBufferView();
     bool CreatePipeline();
     bool EnsureIntermediate(UINT width, UINT height);
+    bool CreateNis();
+    bool EnsureNisOutput(UINT width, UINT height);
+
+    // NIS : agrandit la source dans m_nisOutput (width x height).
+    // Renvoie false si NIS ne peut pas (rapport hors de 1x à 2x).
+    bool RunNis(UINT width, UINT height);
 
     // Une passe = un triangle plein écran avec un pixel shader.
     // Lit 'input' (inputWidth x inputHeight) et dessine dans 'target',
@@ -84,6 +91,19 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_intermediateSRV;
     UINT m_intermediateWidth = 0;
     UINT m_intermediateHeight = 0;
+
+    // NIS : compute shader, ses paramètres et ses tables de coefficients.
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_nisCS;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_nisParams;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_nisCoefScaleSRV;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_nisCoefUsmSRV;
+
+    // Image agrandie par NIS (écrite par le compute shader).
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_nisOutput;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_nisOutputUAV;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_nisOutputSRV;
+    UINT m_nisOutputWidth = 0;
+    UINT m_nisOutputHeight = 0;
 };
 
 } // namespace CapturePipeline
