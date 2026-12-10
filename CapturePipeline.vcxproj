@@ -134,10 +134,26 @@
     <FxCompile Include="src\shaders\cas_ps.hlsl">
       <ShaderType>Pixel</ShaderType>
     </FxCompile>
+    <FxCompile Include="src\shaders\cursor_ps.hlsl">
+      <ShaderType>Pixel</ShaderType>
+    </FxCompile>
     <FxCompile Include="src\shaders\nis_cs.hlsl">
       <ShaderType>Compute</ShaderType>
     </FxCompile>
+    <FxCompile Include="src\shaders\fg_luma_cs.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </FxCompile>
+    <FxCompile Include="src\shaders\fg_motion_cs.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </FxCompile>
+    <FxCompile Include="src\shaders\fg_refine_cs.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </FxCompile>
+    <FxCompile Include="src\shaders\fg_interp_cs.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </FxCompile>
     <None Include="src\shaders\common.hlsli" />
+    <None Include="src\shaders\fg_common.hlsli" />
     <None Include="src\third_party\nis\NIS_Scaler.h" />
     <ClInclude Include="src\third_party\nis\NIS_Config.h" />
   </ItemGroup>

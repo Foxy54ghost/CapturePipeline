@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <winuser.h>
 #include <shellapi.h>
+#include <dwmapi.h>
 #include <cmath>
 #include <cstdio>
 #include <winrt/base.h>
@@ -53,6 +54,7 @@ void SaveGameSettings()
     settings.scalingMode = g_renderer->GetMode();
     settings.sharpness = g_renderer->GetSharpness();
     settings.displayMode = g_displayModes->Get();
+    settings.frameGeneration = g_renderer->GetFrameGeneration();
     g_settingsStore->Save(settings);
 }
 
@@ -106,6 +108,9 @@ void OnKeyDown(HWND hwnd, WPARAM key)
     case VK_F4:
         g_renderer->SetMode(ScalingMode::Nis);
         break;
+    case VK_F5:
+        g_renderer->SetFrameGeneration(!g_renderer->GetFrameGeneration());
+        break;
     case VK_ADD:
     case VK_OEM_PLUS:
         g_renderer->SetSharpness(g_renderer->GetSharpness() + 0.1f);
@@ -158,6 +163,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+// Fréquence de l'écran où se trouve la fenêtre, en Hz (60 si inconnue).
+int GetRefreshRate(HWND hwnd)
+{
+    MONITORINFOEXW info = {};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info)) {
+        DEVMODEW mode = {};
+        mode.dmSize = sizeof(mode);
+        if (EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+            mode.dmDisplayFrequency > 1) {
+            return static_cast<int>(mode.dmDisplayFrequency);
+        }
+    }
+    return 60;
+}
+
+// Temps actuel en millisecondes, précis (pour mesurer l'écart entre images).
+double NowMs()
+{
+    static LARGE_INTEGER frequency = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return counter.QuadPart * 1000.0 / frequency.QuadPart;
 }
 
 } // namespace anonyme interne
@@ -218,7 +252,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
         return -1;
     }
 
-    wchar_t title[320] = {};
+    wchar_t title[640] = {};
     swprintf_s(title, L"CapturePipeline - %s", targetTitle);
 
     // 1280 x 720 à 100 %, agrandi selon le zoom de l'écran.
@@ -269,6 +303,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     if (settingsStore.Load(settings)) {
         renderer.SetMode(settings.scalingMode);
         renderer.SetSharpness(settings.sharpness);
+        renderer.SetFrameGeneration(settings.frameGeneration);
         if (settings.displayMode == DisplayMode::Fullscreen) {
             displayModes.SetFullscreen();
         }
@@ -288,11 +323,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     }
 
     CursorControl cursorControl;
-    bool cursorInImage = false;
 
     MSG msg = {};
     int framesThisSecond = 0;
     int capturedFps = 0;
+    int shownThisSecond = 0;   // images générées
+    int shownFps = 0;
+    int refreshRate = GetRefreshRate(hwnd);
+    double lastFrameMs = NowMs();
     ULONGLONG lastSecond = GetTickCount64();
 
     while (true) {
@@ -316,19 +354,45 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                                  GetForegroundWindow() == targetWindow;
             cursorControl.Update(overlayActive, targetWindow);
 
-            // Le curseur est dessiné dans l'image seulement en overlay.
+            // En overlay, le vrai curseur est caché : on le dessine nous-mêmes
+            // par-dessus l'image agrandie, à la bonne place. (On ne compte pas
+            // sur la capture : quand le curseur est caché, elle ne le montre pas.)
             // En mode fenêtré, il ferait doublon avec le vrai.
-            bool wantCursorInImage = displayModes.Get() == DisplayMode::Overlay;
-            if (captureStarted && wantCursorInImage != cursorInImage) {
-                capture.SetCursorCaptureEnabled(wantCursorInImage);
-                cursorInImage = wantCursorInImage;
+            HCURSOR cursor = nullptr;
+            int cursorX = 0;
+            int cursorY = 0;
+            if (displayModes.Get() == DisplayMode::Overlay) {
+                CURSORINFO cursorInfo = { sizeof(CURSORINFO) };
+                RECT frameBounds = {};
+                // L'image capturée couvre exactement ce rectangle de la fenêtre du jeu.
+                if (GetCursorInfo(&cursorInfo) &&
+                    SUCCEEDED(DwmGetWindowAttribute(targetWindow, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                                    &frameBounds, sizeof(frameBounds)))) {
+                    cursor = cursorInfo.hCursor; // nullptr si le jeu cache la souris
+                    cursorX = cursorInfo.ptScreenPos.x - frameBounds.left;
+                    cursorY = cursorInfo.ptScreenPos.y - frameBounds.top;
+                }
             }
+            renderer.SetCursor(cursor, cursorX, cursorY);
 
             // Nouvelle image ? On la copie. Sinon on réaffiche la précédente.
             CapturedFrame frame;
             if (captureStarted && capture.TakeLatestFrame(frame)) {
                 renderer.UpdateSource(frame.texture.Get(), frame.width, frame.height);
                 framesThisSecond++;
+
+                // Génération d'images : on affiche d'abord une image
+                // intermédiaire, puis la vraie (Render, plus bas).
+                // Chaque Present attend une synchro verticale : ça ne vaut
+                // le coup que si le jeu va au plus à la moitié de la
+                // fréquence de l'écran (ex. 30 img/s sur un écran 60 Hz).
+                double nowMs = NowMs();
+                double frameIntervalMs = nowMs - lastFrameMs;
+                lastFrameMs = nowMs;
+                double refreshMs = 1000.0 / refreshRate;
+                if (frameIntervalMs > 1.5 * refreshMs && renderer.RenderGenerated()) {
+                    shownThisSecond++;
+                }
             }
 
             // Une fois par seconde : nombre d'images capturées.
@@ -336,17 +400,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
             if (now - lastSecond >= 1000) {
                 capturedFps = framesThisSecond;
                 framesThisSecond = 0;
+                // Images différentes affichées = capturées + générées.
+                shownFps = capturedFps + shownThisSecond;
+                shownThisSecond = 0;
+                refreshRate = GetRefreshRate(hwnd); // la fenêtre a pu changer d'écran
                 lastSecond = now;
                 g_titleDirty = true;
             }
 
             if (g_titleDirty) {
                 g_titleDirty = false;
-                swprintf_s(title, L"%s | %s | Netteté %d %% | %d img/s"
-                                  L"   [F1-F4 mode, +/- netteté, F11 plein écran, Ctrl+Alt+S overlay]",
+                wchar_t fgText[64] = L"";
+                if (renderer.GetFrameGeneration()) {
+                    swprintf_s(fgText, L" | Génération x2 : %d img/s affichées", shownFps);
+                }
+                swprintf_s(title, L"%s | %s | Netteté %d %% | %d img/s%s"
+                                  L"   [F1-F4 mode, +/- netteté, F5 génération, F11 plein écran, Ctrl+Alt+S overlay]",
                            targetTitle, renderer.GetModeName(),
                            static_cast<int>(std::lround(renderer.GetSharpness() * 100.0f)),
-                           capturedFps);
+                           capturedFps, fgText);
                 SetWindowTextW(hwnd, title);
             }
 

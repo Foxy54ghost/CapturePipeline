@@ -118,6 +118,9 @@ bool GameSettingsStore::Load(GameSettings& settings) const
             settings.displayMode = entry.mode;
         }
     }
+
+    settings.frameGeneration = GetPrivateProfileIntW(
+        m_section.c_str(), L"framegen", settings.frameGeneration ? 1 : 0, m_iniPath.c_str()) != 0;
     return true;
 }
 
@@ -141,6 +144,9 @@ void GameSettingsStore::Save(const GameSettings& settings) const
             WritePrivateProfileStringW(m_section.c_str(), L"display", entry.name, m_iniPath.c_str());
         }
     }
+
+    WritePrivateProfileStringW(m_section.c_str(), L"framegen",
+                               settings.frameGeneration ? L"1" : L"0", m_iniPath.c_str());
 }
 
 } // namespace CapturePipeline

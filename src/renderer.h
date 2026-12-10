@@ -28,6 +28,21 @@ public:
     // Sans source : fond bleu.
     void Render();
 
+    // Génération d'images (x2) : crée une image intermédiaire entre
+    // l'image précédente et l'actuelle, l'agrandit et fait le Present.
+    // A appeler juste après UpdateSource, avant Render.
+    // Renvoie false si elle n'est pas active ou pas encore possible
+    // (il faut deux images de même taille).
+    bool RenderGenerated();
+
+    // Curseur de la souris à dessiner par-dessus l'image (mode overlay).
+    // (x, y) : pointe du curseur, en pixels de l'image capturée.
+    // cursor = nullptr : pas de curseur.
+    void SetCursor(HCURSOR cursor, int x, int y);
+
+    void SetFrameGeneration(bool enabled) { m_frameGeneration = enabled; }
+    bool GetFrameGeneration() const { return m_frameGeneration; }
+
     // A appeler sur WM_SIZE.
     void Resize(UINT width, UINT height);
 
@@ -51,7 +66,24 @@ private:
 
     // NIS : agrandit la source dans m_nisOutput (width x height).
     // Renvoie false si NIS ne peut pas (rapport hors de 1x à 2x).
-    bool RunNis(UINT width, UINT height);
+    bool RunNis(ID3D11ShaderResourceView* input, UINT width, UINT height);
+
+    // Agrandit 'input' (taille de la source) dans la fenêtre et fait le Present.
+    void RenderFrom(ID3D11ShaderResourceView* input);
+
+    bool CreateCursorResources();
+    bool UpdateCursorTexture(HCURSOR cursor);
+
+    // Dessine le curseur (s'il y en a un), puis fait le Present.
+    // scale, outX, outY : comment la source a été placée dans la fenêtre.
+    void DrawCursorAndPresent(float scale, UINT outX, UINT outY);
+
+    bool CreateFrameGeneration();
+    bool EnsureFrameGenerationTextures();
+    void RunCompute(ID3D11ComputeShader* shader, ID3D11ShaderResourceView* const* inputs,
+                    UINT inputCount, ID3D11UnorderedAccessView* output,
+                    UINT inWidth, UINT inHeight, UINT outWidth, UINT outHeight,
+                    UINT groupsX, UINT groupsY, UINT isColor);
 
     // Une passe = un triangle plein écran avec un pixel shader.
     // Lit 'input' (inputWidth x inputHeight) et dessine dans 'target',
@@ -104,6 +136,47 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_nisOutputSRV;
     UINT m_nisOutputWidth = 0;
     UINT m_nisOutputHeight = 0;
+
+    // Curseur de la souris.
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> m_cursorPS;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> m_alphaBlend;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_cursorView;
+    HCURSOR m_cursor = nullptr;         // curseur à dessiner
+    HCURSOR m_cursorLoaded = nullptr;   // curseur dont m_cursorView est l'image
+    int m_cursorX = 0;
+    int m_cursorY = 0;
+    int m_cursorWidth = 0;
+    int m_cursorHeight = 0;
+    int m_cursorHotspotX = 0;
+    int m_cursorHotspotY = 0;
+
+    // Génération d'images.
+    // Texture lisible et modifiable par un compute shader.
+    struct ComputeTexture {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+    };
+    bool m_frameGeneration = false;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_fgLumaCS;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_fgMotionCS;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_fgRefineCS;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_fgInterpCS;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_fgParams;
+
+    // Image capturée précédente (même taille que la source).
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_prevSourceTexture;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_prevSourceView;
+    bool m_hasPrevious = false;
+
+    // Niveaux de gris à la moitié et au quart, pour A (prev) et B (cur).
+    ComputeTexture m_lumaHalf[2];
+    ComputeTexture m_lumaQuarter[2];
+    ComputeTexture m_motionCoarse;   // un pixel par bloc de 16 x 16
+    ComputeTexture m_motion;         // idem, affiné
+    ComputeTexture m_generated;      // l'image intermédiaire
+    UINT m_fgWidth = 0;              // taille de source pour laquelle
+    UINT m_fgHeight = 0;             // ces textures ont été créées
 };
 
 } // namespace CapturePipeline
