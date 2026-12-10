@@ -88,6 +88,7 @@
     <ClInclude Include="src\capture.h" />
     <ClInclude Include="src\cursor_control.h" />
     <ClInclude Include="src\display_modes.h" />
+    <ClInclude Include="src\game_settings.h" />
     <ClInclude Include="src\renderer.h" />
     <ClInclude Include="src\window_enum.h" />
     <ClInclude Include="src\window_picker.h" />
@@ -96,6 +97,7 @@
     <ClCompile Include="src\capture.cpp" />
     <ClCompile Include="src\cursor_control.cpp" />
     <ClCompile Include="src\display_modes.cpp" />
+    <ClCompile Include="src\game_settings.cpp" />
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\renderer.cpp" />
     <ClCompile Include="src\window_enum.cpp" />
