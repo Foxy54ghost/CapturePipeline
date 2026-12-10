@@ -1,0 +1,11 @@
+# Fichiers générés par la compilation
+bin/
+obj/
+x64/
+*.obj
+*.pdb
+*.ilk
+
+# Fichiers locaux de Visual Studio
+.vs/
+*.user

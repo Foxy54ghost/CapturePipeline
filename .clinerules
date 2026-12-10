@@ -1,0 +1,16 @@
+﻿Le terminal est PowerShell sur Windows.
+Visual Studio 2026 Insiders est installé ici :
+C:\Program Files\Microsoft Visual Studio\18\Insiders
+MSBuild est ici :
+C:\Program Files\Microsoft Visual Studio\18\Insiders\MSBuild\Current\Bin\MSBuild.exe
+Avant d'utiliser cl.exe, lance :
+& "C:\Program Files\Microsoft Visual Studio\18\Insiders\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64
+Ne cherche pas d'autres chemins.
+Pour compiler, utilise EXACTEMENT cette commande :
+& "C:\Program Files\Microsoft Visual Studio\18\Insiders\MSBuild\Current\Bin\MSBuild.exe" CapturePipeline.vcxproj /p:Configuration=Release /p:Platform=x64
+N'utilise jamais "msbuild" seul.
+N'utilise pas CapturePipeline.sln.
+Le code est dans src\, les shaders dans src\shaders\.
+L'exe est créé dans bin\Release\ (ou bin\Debug\).
+Le projet utilise le toolset v145 et C++20. Ne change pas ces réglages.
+Si tu ajoutes un fichier .cpp, ajoute-le aussi dans CapturePipeline.vcxproj.

@@ -1,0 +1,317 @@
+// CapturePipeline - main.cpp
+// Entrée de l'application Win32 avec boucle de rendu Direct3D 11 + capture WGC
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winuser.h>
+#include <shellapi.h>
+#include <cmath>
+#include <cstdio>
+#include <winrt/base.h>
+#include "renderer.h"
+#include "window_enum.h"
+#include "capture.h"
+#include "window_picker.h"
+#include "display_modes.h"
+#include "cursor_control.h"
+
+// Style Windows moderne pour les boutons et la liste.
+#pragma comment(linker, "\"/manifestdependency:type='win32' \
+name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
+processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+
+using namespace CapturePipeline;
+
+namespace {
+
+// Le renderer est créé après la fenêtre : WndProc le retrouve ici.
+Renderer* g_renderer = nullptr;
+
+// Changement de mode d'affichage (fenêtré, plein écran, overlay).
+DisplayModes* g_displayModes = nullptr;
+
+// La fenêtre capturée (le jeu).
+HWND g_targetWindow = nullptr;
+
+// Mis à true quand le titre doit être réécrit tout de suite.
+bool g_titleDirty = true;
+
+// Identifiant du raccourci global Ctrl+Alt+S.
+constexpr int kOverlayHotkeyId = 1;
+
+// Ctrl+Alt+S : active ou coupe l'overlay.
+// En overlay, notre fenêtre ne reçoit plus le clavier (il va au jeu),
+// donc on passe par un raccourci global, qui marche partout.
+void ToggleOverlay(HWND hwnd)
+{
+    if (g_displayModes->Get() == DisplayMode::Overlay) {
+        g_displayModes->SetWindowed();
+        SetForegroundWindow(hwnd);
+    }
+    else {
+        // Si le jeu est réduit dans la barre des tâches, on le rouvre.
+        if (IsIconic(g_targetWindow)) {
+            ShowWindow(g_targetWindow, SW_RESTORE);
+        }
+        g_displayModes->SetOverlay(g_targetWindow);
+
+        // On rend le clavier au jeu. Windows l'autorise ici parce
+        // qu'on vient de recevoir un raccourci clavier.
+        SetForegroundWindow(g_targetWindow);
+    }
+    g_titleDirty = true;
+}
+
+void OnKeyDown(HWND hwnd, WPARAM key)
+{
+    if (!g_renderer) {
+        return;
+    }
+
+    switch (key) {
+    case VK_F1:
+        g_renderer->SetMode(ScalingMode::Bilinear);
+        break;
+    case VK_F2:
+        g_renderer->SetMode(ScalingMode::BilinearCas);
+        break;
+    case VK_F3:
+        g_renderer->SetMode(ScalingMode::Fsr);
+        break;
+    case VK_ADD:
+    case VK_OEM_PLUS:
+        g_renderer->SetSharpness(g_renderer->GetSharpness() + 0.1f);
+        break;
+    case VK_SUBTRACT:
+    case VK_OEM_MINUS:
+        g_renderer->SetSharpness(g_renderer->GetSharpness() - 0.1f);
+        break;
+    case VK_F11:
+        if (g_displayModes->Get() == DisplayMode::Fullscreen) {
+            g_displayModes->SetWindowed();
+        }
+        else {
+            g_displayModes->SetFullscreen();
+        }
+        break;
+    case VK_ESCAPE:
+        g_displayModes->SetWindowed();
+        break;
+    default:
+        return;
+    }
+    g_titleDirty = true;
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    switch (message) {
+    case WM_SIZE:
+        if (g_renderer) {
+            g_renderer->Resize(LOWORD(lParam), HIWORD(lParam));
+        }
+        return 0;
+
+    case WM_KEYDOWN:
+        OnKeyDown(hwnd, wParam);
+        return 0;
+
+    case WM_HOTKEY:
+        if (wParam == kOverlayHotkeyId && g_displayModes) {
+            ToggleOverlay(hwnd);
+        }
+        return 0;
+
+    case WM_DESTROY:
+        UnregisterHotKey(hwnd, kOverlayHotkeyId);
+        // Sans ça, fermer la fenêtre ne termine pas la boucle principale.
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+} // namespace anonyme interne
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nShowCmd)
+{
+    (void)hPrevInstance;
+    (void)lpCmdLine;
+
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+
+    // Texte net sur les écrans avec zoom (125 %, 150 %...).
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+
+    HWND targetWindow = nullptr;
+
+    if (argc <= 1) {
+        // Lancement normal (double-clic) : fenêtre de choix.
+        if (argv) {
+            LocalFree(argv);
+        }
+
+        targetWindow = PickWindowToCapture(hInstance);
+        if (!targetWindow) {
+            return 0; // fermé sans choisir
+        }
+    }
+    else {
+        // Lancement en ligne de commande : CapturePipeline.exe notepad
+        std::wstring searchTerm = argv[1];
+        targetWindow = FindWindowByTitleSubstring(searchTerm);
+
+        if (argv) {
+            LocalFree(argv);
+        }
+
+        if (!targetWindow) {
+            MessageBoxW(nullptr, L"Aucune fenêtre correspondante trouvée.",
+                        L"CapturePipeline - Erreur", MB_OK | MB_ICONERROR);
+            return -1;
+        }
+    }
+
+    wchar_t targetTitle[256] = {};
+    GetWindowTextW(targetWindow, targetTitle, 256);
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(WNDCLASSEXW);
+    wc.lpfnWndProc = WndProc;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hInstance = hInstance;
+    wc.lpszClassName = L"CapturePipeline";
+
+    if (!RegisterClassExW(&wc)) {
+        return -1;
+    }
+
+    wchar_t title[320] = {};
+    swprintf_s(title, L"CapturePipeline - %s", targetTitle);
+
+    // 1280 x 720 à 100 %, agrandi selon le zoom de l'écran.
+    UINT dpi = GetDpiForSystem();
+    RECT rect = { 100, 100, 100 + MulDiv(1280, dpi, 96), 100 + MulDiv(720, dpi, 96) };
+    AdjustWindowRectExForDpi(&rect, DisplayModes::kWindowedStyle, FALSE, 0, dpi);
+
+    HWND hwnd = CreateWindowW(
+        L"CapturePipeline",
+        title,
+        DisplayModes::kWindowedStyle,
+        rect.left, rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        nullptr,
+        nullptr,
+        hInstance,
+        nullptr
+    );
+
+    if (!hwnd) {
+        return -1;
+    }
+
+    ShowWindow(hwnd, nShowCmd);
+    UpdateWindow(hwnd);
+
+    DisplayModes displayModes(hwnd);
+    g_displayModes = &displayModes;
+    g_targetWindow = targetWindow;
+
+    // Raccourci global : marche même quand le jeu a le clavier.
+    // Échoue si un autre programme l'utilise déjà (ex. Lossless Scaling).
+    if (!RegisterHotKey(hwnd, kOverlayHotkeyId, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S')) {
+        MessageBoxW(hwnd, L"Le raccourci Ctrl+Alt+S est déjà utilisé par un autre programme "
+                    L"(Lossless Scaling ?).\nLe mode overlay ne sera pas disponible.",
+                    L"CapturePipeline - Avertissement", MB_OK | MB_ICONWARNING);
+    }
+
+    RECT clientRect = {};
+    GetClientRect(hwnd, &clientRect);
+    Renderer renderer(hwnd, clientRect.right - clientRect.left, clientRect.bottom - clientRect.top);
+    g_renderer = &renderer;
+
+    CaptureSystem capture(targetWindow, renderer.GetDevice());
+    bool captureStarted = capture.Start();
+
+    if (!captureStarted) {
+        MessageBoxW(hwnd, L"Échec du démarrage de la capture. "
+                    L"L'application continue avec le fond bleu uniquement.",
+                    L"CapturePipeline - Avertissement", MB_OK | MB_ICONWARNING);
+    }
+
+    CursorControl cursorControl;
+    bool cursorInImage = false;
+
+    MSG msg = {};
+    int framesThisSecond = 0;
+    int capturedFps = 0;
+    ULONGLONG lastSecond = GetTickCount64();
+
+    while (true) {
+        if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        } else {
+            // Le jeu a été fermé : on s'arrête aussi.
+            // Sinon l'overlay resterait affiché par-dessus tout.
+            if (!IsWindow(targetWindow)) {
+                DestroyWindow(hwnd);
+                continue;
+            }
+
+            // Souris : seulement en overlay ET quand le jeu a le focus.
+            // Si on fait Alt+Tab vers une autre appli, la souris est libérée.
+            bool overlayActive = displayModes.Get() == DisplayMode::Overlay &&
+                                 GetForegroundWindow() == targetWindow;
+            cursorControl.Update(overlayActive, targetWindow);
+
+            // Le curseur est dessiné dans l'image seulement en overlay.
+            // En mode fenêtré, il ferait doublon avec le vrai.
+            bool wantCursorInImage = displayModes.Get() == DisplayMode::Overlay;
+            if (captureStarted && wantCursorInImage != cursorInImage) {
+                capture.SetCursorCaptureEnabled(wantCursorInImage);
+                cursorInImage = wantCursorInImage;
+            }
+
+            // Nouvelle image ? On la copie. Sinon on réaffiche la précédente.
+            CapturedFrame frame;
+            if (captureStarted && capture.TakeLatestFrame(frame)) {
+                renderer.UpdateSource(frame.texture.Get(), frame.width, frame.height);
+                framesThisSecond++;
+            }
+
+            // Une fois par seconde : nombre d'images capturées.
+            ULONGLONG now = GetTickCount64();
+            if (now - lastSecond >= 1000) {
+                capturedFps = framesThisSecond;
+                framesThisSecond = 0;
+                lastSecond = now;
+                g_titleDirty = true;
+            }
+
+            if (g_titleDirty) {
+                g_titleDirty = false;
+                swprintf_s(title, L"%s | %s | Netteté %d %% | %d img/s"
+                                  L"   [F1-F3 mode, +/- netteté, F11 plein écran, Ctrl+Alt+S overlay]",
+                           targetTitle, renderer.GetModeName(),
+                           static_cast<int>(std::lround(renderer.GetSharpness() * 100.0f)),
+                           capturedFps);
+                SetWindowTextW(hwnd, title);
+            }
+
+            // Render fait le Present (attend la synchro verticale).
+            renderer.Render();
+        }
+    }
+
+    g_displayModes = nullptr;
+    g_renderer = nullptr;
+    return static_cast<int>(msg.wParam);
+}
