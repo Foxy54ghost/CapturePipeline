@@ -13,6 +13,10 @@
 #include "shaders/rcas_ps.h"
 #include "shaders/cas_ps.h"
 #include "shaders/nis_cs.h"
+#include "shaders/fg_luma_cs.h"
+#include "shaders/fg_motion_cs.h"
+#include "shaders/fg_refine_cs.h"
+#include "shaders/fg_interp_cs.h"
 
 // Réglages et tables de coefficients de NIS (SDK NVIDIA, licence MIT).
 #include "third_party/nis/NIS_Config.h"
@@ -35,6 +39,24 @@ struct ShaderParams {
     float pad;
 };
 static_assert(sizeof(ShaderParams) % 16 == 0, "Un cbuffer fait un multiple de 16 octets");
+
+// Même organisation que "cbuffer FgParams" dans fg_common.hlsli.
+struct FgParams {
+    UINT inSize[2];
+    UINT outSize[2];
+    UINT blocks[2];
+    UINT isColor;
+    UINT pad;
+};
+static_assert(sizeof(FgParams) % 16 == 0, "Un cbuffer fait un multiple de 16 octets");
+
+// Un bloc de recherche du mouvement fait 16 x 16 pixels pleine taille.
+constexpr UINT kFgBlockSize = 16;
+
+UINT DivideRoundUp(UINT value, UINT divisor)
+{
+    return (value + divisor - 1) / divisor;
+}
 
 } // namespace anonyme interne
 
@@ -79,6 +101,7 @@ Renderer::Renderer(HWND hwnd, UINT width, UINT height)
     CreateBackBufferView();
     CreatePipeline();
     CreateNis();
+    CreateFrameGeneration();
 }
 
 Renderer::~Renderer() = default;
@@ -261,7 +284,7 @@ bool Renderer::EnsureNisOutput(UINT width, UINT height)
     return true;
 }
 
-bool Renderer::RunNis(UINT width, UINT height)
+bool Renderer::RunNis(ID3D11ShaderResourceView* input, UINT width, UINT height)
 {
     if (!m_nisCS) {
         return false;
@@ -287,7 +310,7 @@ bool Renderer::RunNis(UINT width, UINT height)
     m_context->Unmap(m_nisParams.Get(), 0);
 
     ID3D11ShaderResourceView* inputs[] = {
-        m_sourceView.Get(), m_nisCoefScaleSRV.Get(), m_nisCoefUsmSRV.Get()
+        input, m_nisCoefScaleSRV.Get(), m_nisCoefUsmSRV.Get()
     };
     ID3D11UnorderedAccessView* output = m_nisOutputUAV.Get();
     ID3D11Buffer* params = m_nisParams.Get();
@@ -320,10 +343,22 @@ void Renderer::UpdateSource(ID3D11Texture2D* frameTexture, UINT width, UINT heig
         return;
     }
 
-    // La taille a changé (ou premier appel) : on recrée notre texture.
-    if (!m_sourceTexture || width != m_sourceWidth || height != m_sourceHeight) {
+    // L'image actuelle devient la précédente (pour la génération d'images) :
+    // on échange simplement les deux textures, sans copie.
+    bool sameSize = m_sourceTexture && width == m_sourceWidth && height == m_sourceHeight;
+    if (sameSize && m_prevSourceTexture) {
+        m_sourceTexture.Swap(m_prevSourceTexture);
+        m_sourceView.Swap(m_prevSourceView);
+        m_hasPrevious = true;
+    }
+
+    // La taille a changé (ou premier appel) : on recrée nos textures.
+    if (!sameSize || !m_prevSourceTexture) {
         m_sourceView.Reset();
         m_sourceTexture.Reset();
+        m_prevSourceView.Reset();
+        m_prevSourceTexture.Reset();
+        m_hasPrevious = false;
 
         D3D11_TEXTURE2D_DESC desc = {};
         desc.Width = width;
@@ -335,11 +370,14 @@ void Renderer::UpdateSource(ID3D11Texture2D* frameTexture, UINT width, UINT heig
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-        if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &m_sourceTexture))) {
-            return;
-        }
-        if (FAILED(m_device->CreateShaderResourceView(m_sourceTexture.Get(), nullptr, &m_sourceView))) {
+        if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &m_sourceTexture)) ||
+            FAILED(m_device->CreateShaderResourceView(m_sourceTexture.Get(), nullptr, &m_sourceView)) ||
+            FAILED(m_device->CreateTexture2D(&desc, nullptr, &m_prevSourceTexture)) ||
+            FAILED(m_device->CreateShaderResourceView(m_prevSourceTexture.Get(), nullptr, &m_prevSourceView))) {
+            m_sourceView.Reset();
             m_sourceTexture.Reset();
+            m_prevSourceView.Reset();
+            m_prevSourceTexture.Reset();
             return;
         }
 
@@ -399,13 +437,18 @@ void Renderer::DrawPass(ID3D11RenderTargetView* target, ID3D11ShaderResourceView
 
 void Renderer::Render()
 {
+    RenderFrom(m_sourceView.Get());
+}
+
+void Renderer::RenderFrom(ID3D11ShaderResourceView* input)
+{
     if (!m_swapChain || !m_renderTargetView) {
         return;
     }
 
     ID3D11RenderTargetView* backBuffer = m_renderTargetView.Get();
 
-    if (!m_sourceView || !m_casPS) {
+    if (!input || !m_casPS) {
         // Pas encore d'image : fond bleu.
         const FLOAT blue[] = { 0.1f, 0.1f, 0.3f, 1.0f };
         m_context->ClearRenderTargetView(backBuffer, blue);
@@ -447,7 +490,7 @@ void Renderer::Render()
     if (m_mode == ScalingMode::Nis) {
         UINT nisWidth = (outWidth < m_sourceWidth * 2) ? outWidth : m_sourceWidth * 2;
         UINT nisHeight = (outHeight < m_sourceHeight * 2) ? outHeight : m_sourceHeight * 2;
-        if (RunNis(nisWidth, nisHeight)) {
+        if (RunNis(input, nisWidth, nisHeight)) {
             DrawPass(backBuffer, m_nisOutputSRV.Get(), m_bilinearPS.Get(),
                      nisWidth, nisHeight, outX, outY, outWidth, outHeight, 0.0f);
             m_swapChain->Present(1, 0);
@@ -477,17 +520,185 @@ void Renderer::Render()
 
     if (!sharpenShader || !EnsureIntermediate(outWidth, outHeight)) {
         // Une seule passe, directement dans la fenêtre.
-        DrawPass(backBuffer, m_sourceView.Get(), upscaleShader,
+        DrawPass(backBuffer, input, upscaleShader,
                  m_sourceWidth, m_sourceHeight, outX, outY, outWidth, outHeight, 0.0f);
     }
     else {
-        DrawPass(m_intermediateRTV.Get(), m_sourceView.Get(), upscaleShader,
+        DrawPass(m_intermediateRTV.Get(), input, upscaleShader,
                  m_sourceWidth, m_sourceHeight, 0, 0, outWidth, outHeight, 0.0f);
         DrawPass(backBuffer, m_intermediateSRV.Get(), sharpenShader,
                  outWidth, outHeight, outX, outY, outWidth, outHeight, sharpenValue);
     }
 
     m_swapChain->Present(1, 0);
+}
+
+bool Renderer::CreateFrameGeneration()
+{
+    if (FAILED(m_device->CreateComputeShader(g_fg_luma_cs, sizeof(g_fg_luma_cs), nullptr, &m_fgLumaCS)) ||
+        FAILED(m_device->CreateComputeShader(g_fg_motion_cs, sizeof(g_fg_motion_cs), nullptr, &m_fgMotionCS)) ||
+        FAILED(m_device->CreateComputeShader(g_fg_refine_cs, sizeof(g_fg_refine_cs), nullptr, &m_fgRefineCS)) ||
+        FAILED(m_device->CreateComputeShader(g_fg_interp_cs, sizeof(g_fg_interp_cs), nullptr, &m_fgInterpCS))) {
+        m_fgLumaCS.Reset();
+        return false;
+    }
+
+    D3D11_BUFFER_DESC bufferDesc = {};
+    bufferDesc.ByteWidth = sizeof(FgParams);
+    bufferDesc.Usage = D3D11_USAGE_DYNAMIC;
+    bufferDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bufferDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(m_device->CreateBuffer(&bufferDesc, nullptr, &m_fgParams))) {
+        m_fgLumaCS.Reset();
+        return false;
+    }
+    return true;
+}
+
+bool Renderer::EnsureFrameGenerationTextures()
+{
+    if (m_generated.texture && m_fgWidth == m_sourceWidth && m_fgHeight == m_sourceHeight) {
+        return true;
+    }
+    m_fgWidth = 0;
+    m_fgHeight = 0;
+
+    auto create = [this](ComputeTexture& t, UINT width, UINT height, DXGI_FORMAT format) {
+        t = {};
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        return SUCCEEDED(m_device->CreateTexture2D(&desc, nullptr, &t.texture)) &&
+               SUCCEEDED(m_device->CreateUnorderedAccessView(t.texture.Get(), nullptr, &t.uav)) &&
+               SUCCEEDED(m_device->CreateShaderResourceView(t.texture.Get(), nullptr, &t.srv));
+    };
+
+    UINT halfW = DivideRoundUp(m_sourceWidth, 2);
+    UINT halfH = DivideRoundUp(m_sourceHeight, 2);
+    UINT quarterW = DivideRoundUp(halfW, 2);
+    UINT quarterH = DivideRoundUp(halfH, 2);
+    UINT blocksW = DivideRoundUp(m_sourceWidth, kFgBlockSize);
+    UINT blocksH = DivideRoundUp(m_sourceHeight, kFgBlockSize);
+
+    // Mouvement en R16G16B16A16_FLOAT : toutes les cartes savent le
+    // filtrer en bilinéaire (utilisé pour lisser entre les blocs).
+    bool ok = true;
+    for (int i = 0; i < 2; i++) {
+        ok = ok && create(m_lumaHalf[i], halfW, halfH, DXGI_FORMAT_R32_FLOAT);
+        ok = ok && create(m_lumaQuarter[i], quarterW, quarterH, DXGI_FORMAT_R32_FLOAT);
+    }
+    ok = ok && create(m_motionCoarse, blocksW, blocksH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    ok = ok && create(m_motion, blocksW, blocksH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    ok = ok && create(m_generated, m_sourceWidth, m_sourceHeight, DXGI_FORMAT_R8G8B8A8_UNORM);
+    if (!ok) {
+        m_generated = {};
+        return false;
+    }
+
+    m_fgWidth = m_sourceWidth;
+    m_fgHeight = m_sourceHeight;
+    return true;
+}
+
+void Renderer::RunCompute(ID3D11ComputeShader* shader, ID3D11ShaderResourceView* const* inputs,
+                          UINT inputCount, ID3D11UnorderedAccessView* output,
+                          UINT inWidth, UINT inHeight, UINT outWidth, UINT outHeight,
+                          UINT groupsX, UINT groupsY, UINT isColor)
+{
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (SUCCEEDED(m_context->Map(m_fgParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        FgParams params = {};
+        params.inSize[0] = inWidth;
+        params.inSize[1] = inHeight;
+        params.outSize[0] = outWidth;
+        params.outSize[1] = outHeight;
+        params.blocks[0] = DivideRoundUp(m_sourceWidth, kFgBlockSize);
+        params.blocks[1] = DivideRoundUp(m_sourceHeight, kFgBlockSize);
+        params.isColor = isColor;
+        memcpy(mapped.pData, &params, sizeof(params));
+        m_context->Unmap(m_fgParams.Get(), 0);
+    }
+
+    ID3D11Buffer* params = m_fgParams.Get();
+    ID3D11SamplerState* sampler = m_linearSampler.Get();
+    m_context->CSSetShader(shader, nullptr, 0);
+    m_context->CSSetConstantBuffers(0, 1, &params);
+    m_context->CSSetSamplers(0, 1, &sampler);
+    m_context->CSSetShaderResources(0, inputCount, inputs);
+    m_context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+
+    m_context->Dispatch(groupsX, groupsY, 1);
+
+    // On détache tout : la sortie sera l'entrée de la passe suivante.
+    ID3D11ShaderResourceView* nullViews[4] = {};
+    ID3D11UnorderedAccessView* nullUav = nullptr;
+    m_context->CSSetShaderResources(0, 4, nullViews);
+    m_context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+}
+
+bool Renderer::RenderGenerated()
+{
+    if (!m_frameGeneration || !m_hasPrevious || !m_fgLumaCS || !m_sourceView) {
+        return false;
+    }
+    if (!EnsureFrameGenerationTextures()) {
+        return false;
+    }
+
+    UINT halfW = DivideRoundUp(m_sourceWidth, 2);
+    UINT halfH = DivideRoundUp(m_sourceHeight, 2);
+    UINT quarterW = DivideRoundUp(halfW, 2);
+    UINT quarterH = DivideRoundUp(halfH, 2);
+    UINT blocksW = DivideRoundUp(m_sourceWidth, kFgBlockSize);
+    UINT blocksH = DivideRoundUp(m_sourceHeight, kFgBlockSize);
+
+    // Les compute shaders travaillent par groupes de 8 x 8 threads.
+    constexpr UINT kGroup = 8;
+
+    // 1. Niveaux de gris, à la moitié puis au quart, pour A (0) et B (1).
+    ID3D11ShaderResourceView* colors[2] = { m_prevSourceView.Get(), m_sourceView.Get() };
+    for (int i = 0; i < 2; i++) {
+        RunCompute(m_fgLumaCS.Get(), &colors[i], 1, m_lumaHalf[i].uav.Get(),
+                   m_sourceWidth, m_sourceHeight, halfW, halfH,
+                   DivideRoundUp(halfW, kGroup), DivideRoundUp(halfH, kGroup), 1);
+        ID3D11ShaderResourceView* half = m_lumaHalf[i].srv.Get();
+        RunCompute(m_fgLumaCS.Get(), &half, 1, m_lumaQuarter[i].uav.Get(),
+                   halfW, halfH, quarterW, quarterH,
+                   DivideRoundUp(quarterW, kGroup), DivideRoundUp(quarterH, kGroup), 0);
+    }
+
+    // 2. Mouvement grossier, au quart.
+    ID3D11ShaderResourceView* quarters[2] = { m_lumaQuarter[0].srv.Get(), m_lumaQuarter[1].srv.Get() };
+    RunCompute(m_fgMotionCS.Get(), quarters, 2, m_motionCoarse.uav.Get(),
+               quarterW, quarterH, blocksW, blocksH,
+               DivideRoundUp(blocksW, kGroup), DivideRoundUp(blocksH, kGroup), 0);
+
+    // 3. Mouvement affiné, à la moitié.
+    ID3D11ShaderResourceView* refineInputs[3] = {
+        m_lumaHalf[0].srv.Get(), m_lumaHalf[1].srv.Get(), m_motionCoarse.srv.Get()
+    };
+    RunCompute(m_fgRefineCS.Get(), refineInputs, 3, m_motion.uav.Get(),
+               halfW, halfH, blocksW, blocksH,
+               DivideRoundUp(blocksW, kGroup), DivideRoundUp(blocksH, kGroup), 0);
+
+    // 4. Image intermédiaire, pleine taille.
+    ID3D11ShaderResourceView* interpInputs[3] = {
+        m_prevSourceView.Get(), m_sourceView.Get(), m_motion.srv.Get()
+    };
+    RunCompute(m_fgInterpCS.Get(), interpInputs, 3, m_generated.uav.Get(),
+               m_sourceWidth, m_sourceHeight, m_sourceWidth, m_sourceHeight,
+               DivideRoundUp(m_sourceWidth, kGroup), DivideRoundUp(m_sourceHeight, kGroup), 0);
+    m_context->CSSetShader(nullptr, nullptr, 0);
+
+    // 5. On l'agrandit et on l'affiche comme une image normale.
+    RenderFrom(m_generated.srv.Get());
+    return true;
 }
 
 void Renderer::Resize(UINT width, UINT height)
